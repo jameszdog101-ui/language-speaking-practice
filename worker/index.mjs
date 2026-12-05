@@ -7,7 +7,7 @@ import { wavDuration, audioResponse } from './audio.mjs';
 import { readLimits, readQuestions, rosterStatements } from './assignment-settings.mjs';
 import { rosterRoutes } from './rosters.mjs';
 import { cardWrites, claimVocabulary, finishVocabulary, learningRoutes, vocabularyStatus } from './learning.mjs';
-import { generateVocabulary, splitAssignmentText } from './gemini.mjs';
+import { generateVocabulary, parseBatchCount, splitAssignmentText } from './gemini.mjs';
 const MAX_AUDIO = 15 * 1024 * 1024;
 const AUDIO_TYPES = new Set([
   "audio/webm",
@@ -871,12 +871,14 @@ async function api(req, env, url, ctx) {
     let lease = null, vocabularyVersion = a.vocabulary_version;
     if (a.publication_state === 'published' && (vocabularyVersion >= 2 || b.generateVocabulary === true) && changedQuestions.length) {
       if (t.id !== a.teacher_id) return fail('請由作業發布教師更新需要重新生成語塊卡的內容', 403);
+      let batchCount = null;
+      try { batchCount = parseBatchCount(b.batchCount); } catch (error) { return fail(error.message, 400); }
       lease = await claimVocabulary(env, a);
       if (!lease) return fail('語塊卡正在生成或作業已更新，請重新讀取', 409);
       try {
         const next = { language, cefr: limits.cefr, chunk_size: limits.chunkSize,
           vocabulary_version: chunkChanged ? vocabularyVersion + 1 : Math.max(2, vocabularyVersion) };
-        const output = await generateVocabulary(env, t.id, next, vocabularyVersion === 1 ? nextQuestions : changedQuestions);
+        const output = await generateVocabulary(env, t.id, next, vocabularyVersion === 1 ? nextQuestions : changedQuestions, batchCount);
         changes.push(...(await cardWrites(env, hash, next, output)).statements);
         vocabularyVersion = next.vocabulary_version;
       } catch (error) {

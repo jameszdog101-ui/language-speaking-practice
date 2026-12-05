@@ -1,5 +1,5 @@
 import { audioResponse } from './audio.mjs';
-import { geminiSettings, generateVocabulary, hasChineseTranslation, readWordFamily, validVerbForms } from './gemini.mjs';
+import { geminiSettings, generateVocabularyBatch, hasChineseTranslation, mergeVocabularyOutputs, parseBatchCount, planVocabularyBatches, readWordFamily, validVerbForms } from './gemini.mjs';
 
 const audioTypes = new Set(['audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/webm', 'audio/aac']);
 const maxAudioBytes = 15 * 1024 * 1024;
@@ -78,14 +78,25 @@ export function vocabularyStatus(assignment) {
   };
 }
 
-export async function generateAssignmentVocabulary(env, { assignmentId, teacherId, revision, lease }, hash) {
-  const assignment = await env.DB.prepare(`SELECT * FROM assignments WHERE id=? AND teacher_id=? AND revision=?
-    AND vocabulary_job_token=? AND vocabulary_job_until>? AND deleted_at IS NULL`)
+export async function assertVocabularyLease(env, { assignmentId, teacherId, revision, lease }) {
+  const assignment = await env.DB.prepare(`SELECT id,language,cefr,chunk_size,vocabulary_version FROM assignments
+    WHERE id=? AND teacher_id=? AND revision=? AND vocabulary_job_token=? AND vocabulary_job_until>? AND deleted_at IS NULL`)
     .bind(assignmentId, teacherId, revision, lease, new Date().toISOString()).first();
   if (!assignment) throw Error('生成期間作業已有更新或已移除');
+  return assignment;
+}
+
+export async function loadVocabularyJob(env, job) {
+  const assignment = await assertVocabularyLease(env, job);
+  const { results: questions } = await env.DB.prepare('SELECT id,text FROM sentences WHERE assignment_id=? ORDER BY position')
+    .bind(job.assignmentId).all();
+  return { assignment, questions, batches: planVocabularyBatches(assignment, questions, job.batchCount ?? null) };
+}
+
+export async function saveVocabularyJob(env, job, assignment, questions, batchOutputs, hash) {
+  await assertVocabularyLease(env, job);
   const version = assignment.vocabulary_version + 1;
-  const { results: questions } = await env.DB.prepare('SELECT id,text FROM sentences WHERE assignment_id=? ORDER BY position').bind(assignmentId).all();
-  const output = await generateVocabulary(env, teacherId, assignment, questions);
+  const output = mergeVocabularyOutputs(questions, batchOutputs);
   let pending = 0;
   for (const question of output) {
     if (!question.cards.some(card => card.pendingDetails)) continue;
@@ -110,16 +121,25 @@ export async function generateAssignmentVocabulary(env, { assignmentId, teacherI
       AND assignment_language=? AND assignment_cefr=? AND NOT EXISTS (
         SELECT 1 FROM answers ans LEFT JOIN sentences q ON q.id=ans.sentence_id
         WHERE ans.session_id=s.id AND (q.id IS NULL OR q.text IS NOT ans.question_text)
-      )`).bind(version, assignmentId, assignment.language, assignment.cefr)] : [];
+      )`).bind(version, job.assignmentId, assignment.language, assignment.cefr)] : [];
   await env.DB.batch([
     env.DB.prepare(`UPDATE assignments SET publication_state='published',vocabulary_version=?,
       revision=CASE WHEN vocabulary_job_token=? THEN ? ELSE revision END,
       vocabulary_job_token=NULL,vocabulary_job_until=NULL,vocabulary_job_error=? WHERE id=?`)
-      .bind(version, lease, revision + 1, pending ? `語塊卡已更新，${pending} 個詞的詳細說明待補。` : null, assignmentId),
+      .bind(version, job.lease, job.revision + 1, pending ? `語塊卡已更新，${pending} 個詞的詳細說明待補。` : null, job.assignmentId),
     ...cards.statements,
     ...firstCards,
   ]);
   return { published: true, count: cards.count };
+}
+
+export async function generateAssignmentVocabulary(env, job, hash) {
+  const { assignment, questions, batches } = await loadVocabularyJob(env, job);
+  const batchOutputs = [];
+  for (const batch of batches) {
+    batchOutputs.push(await generateVocabularyBatch(env, job.teacherId, assignment, batch));
+  }
+  return saveVocabularyJob(env, job, assignment, questions, batchOutputs, hash);
 }
 
 export async function learningRoutes(req, env, url, h) {
@@ -140,6 +160,16 @@ export async function learningRoutes(req, env, url, h) {
     if (publishing && assignment.publication_state === 'published')
       return response({ published: true, generating: vocabularyStatus(assignment).generating });
     if (!publishing && assignment.publication_state === 'draft') return fail('請先發布作業', 409);
+    let batchCount = null;
+    try {
+      const raw = await req.text();
+      if (raw.trim()) {
+        const body = JSON.parse(raw);
+        batchCount = parseBatchCount(body?.batchCount);
+      }
+    } catch (error) {
+      return fail(error instanceof SyntaxError ? 'JSON 格式錯誤' : error.message, 400);
+    }
     const enqueue = async () => {
       const lease = await claimVocabulary(env, assignment, 15 * 60 * 1000, publishing);
       if (!lease) {
@@ -151,7 +181,13 @@ export async function learningRoutes(req, env, url, h) {
       try {
         await env.VOCABULARY_WORKFLOW.create({
           id: lease,
-          params: { assignmentId: assignment.id, teacherId: account.id, revision: assignment.revision + Number(publishing), lease },
+          params: {
+            assignmentId: assignment.id,
+            teacherId: account.id,
+            revision: assignment.revision + Number(publishing),
+            lease,
+            ...(batchCount ? { batchCount } : {}),
+          },
         });
         return response({ published: true, generating: true }, 202);
       } catch {

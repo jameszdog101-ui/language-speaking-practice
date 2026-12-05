@@ -274,108 +274,258 @@ export async function splitAssignmentText(env, teacherId, input) {
   return cuts.slice(0, -1).map((cut, index) => text.slice(cut, cuts[index + 1]).trim());
 }
 
-export async function generateVocabulary(env, ownerId, assignment, questions) {
-  const maxChunkWords = chunkSizes[assignment.chunk_size] ?? chunkSizes.small;
-  const input = questions.map(q => ({ id: q.id, text: q.text, tokens: wordTokens(q.text, assignment.language) }));
+const sentenceBoundary = /[.!?。！？;；…\r\n]/u;
+export const MAX_VOCABULARY_BATCHES = 60;
+
+export function parseBatchCount(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const count = Number(value);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_VOCABULARY_BATCHES) {
+    throw Error(`語塊分批數量須為 1–${MAX_VOCABULARY_BATCHES} 的整數。`);
+  }
+  return count;
+}
+
+function batchLimits(language) {
+  return language === 'en' ? { maxTokens: 35, maxQuestions: 3 } : { maxTokens: 45, maxQuestions: 4 };
+}
+
+function splitQuestionSlices(question, language, maxTokens) {
+  const tokens = wordTokens(question.text, language);
+  if (tokens.length <= maxTokens) {
+    return [{ questionId: question.id, id: question.id, text: question.text, offset: 0, tokens }];
+  }
+  const sentences = [];
+  let start = 0;
+  for (let index = 1; index < tokens.length; index++) {
+    if (sentenceBoundary.test(question.text.slice(tokens[index - 1].end, tokens[index].start))) {
+      sentences.push([start, index - 1]);
+      start = index;
+    }
+  }
+  sentences.push([start, tokens.length - 1]);
+  const ranges = [];
+  for (const [sentStart, sentEnd] of sentences) {
+    for (let cursor = sentStart; cursor <= sentEnd; cursor += maxTokens) {
+      const rangeEnd = Math.min(sentEnd, cursor + maxTokens - 1);
+      const last = ranges[ranges.length - 1];
+      if (last && (rangeEnd - last[0] + 1) <= maxTokens) last[1] = rangeEnd;
+      else ranges.push([cursor, rangeEnd]);
+    }
+  }
+  return ranges.map(([firstIndex, lastIndex], sliceIndex) => {
+    const charStart = firstIndex === 0 ? 0 : tokens[firstIndex].start;
+    const charEnd = lastIndex === tokens.length - 1 ? question.text.length : tokens[lastIndex + 1].start;
+    return {
+      questionId: question.id,
+      id: `${question.id}#${sliceIndex}`,
+      text: question.text.slice(charStart, charEnd),
+      offset: charStart,
+      tokens: tokens.slice(firstIndex, lastIndex + 1).map(token => ({
+        text: token.text,
+        start: token.start - charStart,
+        end: token.end - charStart,
+      })),
+    };
+  });
+}
+
+function partitionSlicesIntoBatches(slices, targetBatchCount) {
+  const desired = Math.max(1, Math.min(targetBatchCount, slices.length));
+  if (desired === 1) return [slices];
+  if (desired === slices.length) return slices.map(slice => [slice]);
+  const batches = [];
+  let cursor = 0;
+  let remainingTokens = slices.reduce((sum, slice) => sum + slice.tokens.length, 0);
+  for (let batchIndex = 0; batchIndex < desired; batchIndex++) {
+    const remainingBatches = desired - batchIndex;
+    if (remainingBatches === 1) {
+      batches.push(slices.slice(cursor));
+      break;
+    }
+    const maxEnd = slices.length - (remainingBatches - 1);
+    const target = remainingTokens / remainingBatches;
+    let sum = 0;
+    let end = cursor;
+    while (end < maxEnd) {
+      const next = slices[end].tokens.length;
+      if (end > cursor && sum + next > target && Math.abs((sum + next) - target) >= Math.abs(sum - target)) {
+        break;
+      }
+      sum += next;
+      end++;
+      if (sum >= target) break;
+    }
+    batches.push(slices.slice(cursor, end));
+    remainingTokens -= sum;
+    cursor = end;
+  }
+  return batches;
+}
+
+export function planVocabularyBatches(assignment, questions, requestedBatches = null) {
+  const batchCount = parseBatchCount(requestedBatches);
+  if (batchCount) {
+    const totalTokens = questions.reduce((sum, question) => sum + wordTokens(question.text, assignment.language).length, 0);
+    const maxSliceTokens = Math.max(1, Math.ceil(totalTokens / batchCount));
+    const slices = questions.flatMap(question => splitQuestionSlices(question, assignment.language, maxSliceTokens));
+    return slices.length ? partitionSlicesIntoBatches(slices, batchCount) : [];
+  }
+  const { maxTokens, maxQuestions } = batchLimits(assignment.language);
+  const slices = questions.flatMap(question => splitQuestionSlices(question, assignment.language, maxTokens));
+  const batches = [];
+  let current = [], currentTokens = 0;
+  for (const slice of slices) {
+    const count = slice.tokens.length;
+    if (current.length && (current.length >= maxQuestions || currentTokens + count > maxTokens)) {
+      batches.push(current);
+      current = [];
+      currentTokens = 0;
+    }
+    current.push(slice);
+    currentTokens += count;
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+
+function parseQuestionCards(assignment, maxChunkWords, question, result) {
+  const candidates = [], cards = [];
+  const english = assignment.language === 'en';
+  const examplesCount = english ? 3 : 2;
+  const covered = new Set();
+  const incompleteTokens = Array.isArray(result?.incompleteTokens) ? result.incompleteTokens : [];
+  for (const index of incompleteTokens) {
+    const token = question.tokens[index];
+    if (!Number.isInteger(index) || !token || covered.has(index) ||
+      !/^(?:[-—–](?![\p{L}\p{N}])|…|\.{3})/u.test(question.text.slice(token.end)))
+      continue;
+    covered.add(index);
+  }
+  const strings = (items, max) => Array.isArray(items) ? [...new Set(items
+    .filter(x => typeof x === 'string' && x.trim()).map(x => x.trim().slice(0, 350)))].slice(0, max) : [];
+  for (const card of Array.isArray(result?.cards) ? result.cards : []) {
+    const first = question.tokens[card?.startToken], last = question.tokens[card?.endToken];
+    if (!first || !last || !Number.isInteger(card.startToken) || !Number.isInteger(card.endToken) ||
+      card.startToken > card.endToken || last.end - first.start > 180)
+      continue;
+    const word = question.text.slice(first.start, last.end);
+    const field = (name, limit) => typeof card?.[name] === 'string' ? card[name].trim().slice(0, limit) : '';
+    const meaning = field('meaning', 350), pronunciation = field('pronunciation', 180), usage = field('usage', 350);
+    const rawPartOfSpeech = field('partOfSpeech', 80);
+    const partOfSpeech = english && rawPartOfSpeech === '動詞片語' ? '片語動詞' : rawPartOfSpeech;
+    const length = card.endToken - card.startToken + 1;
+    const exceptionReason = field('exceptionReason', 180);
+    const exception = length > maxChunkWords && length <= 8 &&
+      /^(慣用語|片語動詞|專有名詞)$/u.test(partOfSpeech) &&
+      (exceptionReason.match(/\p{Script=Han}/gu) || []).length >= 6 &&
+      /固定|慣用|專有|正式|全名|拆開|拆分|不可分|約定俗成/u.test(exceptionReason);
+    if ((length > maxChunkWords && !exception) || /子句|從句|完整句/u.test(partOfSpeech)) continue;
+    if (!meaning || !pronunciation || !usage || !partOfSpeech) continue;
+    const indexes = [];
+    for (let index = card.startToken; index <= card.endToken; index++) {
+      if (index > card.startToken && sentenceBoundary.test(question.text.slice(question.tokens[index - 1].end, question.tokens[index].start))) break;
+      indexes.push(index);
+    }
+    if (indexes.length !== length || indexes.some(index => covered.has(index))) continue;
+    const baseForm = field('baseForm', 180);
+    const usageTranslation = field('usageZh', 350);
+    const usageZh = /\p{Script=Han}/u.test(usageTranslation) ? usageTranslation : '';
+    const reviewFields = [];
+    const rawExamples = Array.isArray(card.examples) ? card.examples : [];
+    const examples = [...new Set(rawExamples.map(example => formatExample(example, english)).filter(Boolean))].slice(0, examplesCount);
+    if (examples.length < examplesCount && (partOfSpeech !== '專有名詞' || rawExamples.length))
+      reviewFields.push(english ? '雙語例句' : '例句');
+    const wordFamily = [];
+    let verbForms = [];
+    if (english) {
+      if (!baseForm) reviewFields.push('原形');
+      if (!usageZh) reviewFields.push('使用情境的中文解釋');
+      if (/^(動詞|片語動詞|助動詞)$/.test(partOfSpeech)) {
+        const forms = Array.isArray(card.verbForms) ? card.verbForms.map(value => {
+          const form = sentenceValue(value);
+          return form.length <= 180 ? form : '';
+        }) : [];
+        if (baseForm && forms[0]?.toLowerCase() === baseForm.toLowerCase()) forms[0] = baseForm;
+        if (baseForm && validVerbForms(partOfSpeech, baseForm, forms)) verbForms = forms;
+        else reviewFields.push('動詞三態');
+      }
+      const family = Array.isArray(card.wordFamily) ? card.wordFamily.slice(0, 6) : [];
+      for (const entry of family) {
+        try {
+          const [member] = readWordFamily([{ ...entry, example: formatExample(entry?.example, true) }]);
+          if (!wordFamily.some(existing => existing.word.toLowerCase() === member.word.toLowerCase())) wordFamily.push(member);
+        } catch { /* Keep other verified family entries on this card. */ }
+      }
+      if (wordFamily.length < family.length) reviewFields.push('詞族');
+    }
+    candidates.push({ indexes, exception, card: {
+      start: first.start + question.offset, end: last.end + question.offset, word, phrase: word, pronunciation, partOfSpeech, baseForm, meaning, usage, usageZh,
+      wordFamily, verbForms, ...(reviewFields.length ? { reviewFields } : {}),
+      ...(exception ? { exceptionReason } : {}),
+      examples, similar: strings(card.similar, 3), language: assignment.language, cefr: assignment.cefr,
+    } });
+  }
+  candidates.sort((a, b) => Number(b.exception) - Number(a.exception) || a.indexes.length - b.indexes.length ||
+    (a.card.reviewFields?.length || 0) - (b.card.reviewFields?.length || 0) || a.card.start - b.card.start);
+  for (const candidate of candidates) {
+    if (candidate.indexes.some(index => covered.has(index))) continue;
+    candidate.indexes.forEach(index => covered.add(index));
+    cards.push(candidate.card);
+  }
+  for (const [index, token] of question.tokens.entries()) {
+    if (covered.has(index)) continue;
+    cards.push({ start: token.start + question.offset, end: token.end + question.offset, word: token.text, phrase: token.text, pronunciation: '', partOfSpeech: '',
+      baseForm: '', meaning: '', usage: '', usageZh: '', examples: [], similar: [], wordFamily: [], verbForms: [],
+      language: assignment.language, cefr: assignment.cefr, pendingDetails: true, reviewFields: ['詞義與例句'] });
+  }
+  cards.sort((a, b) => a.start - b.start);
+  return { questionId: question.questionId, cards, coveredCount: covered.size };
+}
+
+async function requestBatchCards(env, ownerId, assignment, maxChunkWords, batch) {
   const payload = JSON.stringify({ language: assignment.language, cefr: assignment.cefr, maxChunkWords,
-    questions: input.map(q => ({ id: q.id, text: q.text, lastToken: q.tokens.length - 1,
+    questions: batch.map(q => ({ id: q.id, text: q.text, lastToken: q.tokens.length - 1,
       tokens: q.tokens.map((token, index) => [index, token.text]) })) });
   if (payload.length > 90000) throw Error('作業內容超過單次生成範圍，請減少每份作業的文字量');
   const output = await generateJSON(env, ownerId, instructions, payload, schema, 'Gemini 回傳不完整，原有單字卡已保留');
   if (!Array.isArray(output?.questions))
     throw Error('Gemini 回傳的題目不完整，請重試');
-  return input.map(question => {
-    const result = output.questions.find(q => q?.id === question.id);
-    const candidates = [], cards = [];
-    const english = assignment.language === 'en';
-    const examplesCount = english ? 3 : 2;
-    const covered = new Set();
-    const incompleteTokens = Array.isArray(result?.incompleteTokens) ? result.incompleteTokens : [];
-    for (const index of incompleteTokens) {
-      const token = question.tokens[index];
-      if (!Number.isInteger(index) || !token || covered.has(index) ||
-        !/^(?:[-—–](?![\p{L}\p{N}])|…|\.{3})/u.test(question.text.slice(token.end)))
-        continue;
-      covered.add(index);
-    }
-    const strings = (items, max) => Array.isArray(items) ? [...new Set(items
-      .filter(x => typeof x === 'string' && x.trim()).map(x => x.trim().slice(0, 350)))].slice(0, max) : [];
-    for (const card of Array.isArray(result?.cards) ? result.cards : []) {
-      const first = question.tokens[card?.startToken], last = question.tokens[card?.endToken];
-      if (!first || !last || !Number.isInteger(card.startToken) || !Number.isInteger(card.endToken) ||
-        card.startToken > card.endToken || last.end - first.start > 180)
-        continue;
-      const word = question.text.slice(first.start, last.end);
-      const field = (name, limit) => typeof card?.[name] === 'string' ? card[name].trim().slice(0, limit) : '';
-      const meaning = field('meaning', 350), pronunciation = field('pronunciation', 180), usage = field('usage', 350);
-      const rawPartOfSpeech = field('partOfSpeech', 80);
-      const partOfSpeech = english && rawPartOfSpeech === '動詞片語' ? '片語動詞' : rawPartOfSpeech;
-      const length = card.endToken - card.startToken + 1;
-      const exceptionReason = field('exceptionReason', 180);
-      const exception = length > maxChunkWords && length <= 8 &&
-        /^(慣用語|片語動詞|專有名詞)$/u.test(partOfSpeech) &&
-        (exceptionReason.match(/\p{Script=Han}/gu) || []).length >= 6 &&
-        /固定|慣用|專有|正式|全名|拆開|拆分|不可分|約定俗成/u.test(exceptionReason);
-      if ((length > maxChunkWords && !exception) || /子句|從句|完整句/u.test(partOfSpeech)) continue;
-      if (!meaning || !pronunciation || !usage || !partOfSpeech) continue;
-      const indexes = [];
-      for (let index = card.startToken; index <= card.endToken; index++) {
-        if (index > card.startToken && /[.!?。！？;；…\r\n]/u.test(question.text.slice(question.tokens[index - 1].end, question.tokens[index].start))) break;
-        indexes.push(index);
+  return batch.map(question => parseQuestionCards(assignment, maxChunkWords, question,
+    output.questions.find(q => q?.id === question.id)));
+}
+
+export async function generateVocabularyBatch(env, ownerId, assignment, batch) {
+  const maxChunkWords = chunkSizes[assignment.chunk_size] ?? chunkSizes.small;
+  const results = await requestBatchCards(env, ownerId, assignment, maxChunkWords, batch);
+  if (batch.length > 1) {
+    for (let index = 0; index < batch.length; index++) {
+      if (batch[index].tokens.length > 0 && results[index].coveredCount === 0) {
+        const [retried] = await requestBatchCards(env, ownerId, assignment, maxChunkWords, [batch[index]]);
+        if (retried.coveredCount > 0) results[index] = retried;
       }
-      if (indexes.length !== length || indexes.some(index => covered.has(index))) continue;
-      const baseForm = field('baseForm', 180);
-      const usageTranslation = field('usageZh', 350);
-      const usageZh = /\p{Script=Han}/u.test(usageTranslation) ? usageTranslation : '';
-      const reviewFields = [];
-      const rawExamples = Array.isArray(card.examples) ? card.examples : [];
-      const examples = [...new Set(rawExamples.map(example => formatExample(example, english)).filter(Boolean))].slice(0, examplesCount);
-      if (examples.length < examplesCount && (partOfSpeech !== '專有名詞' || rawExamples.length))
-        reviewFields.push(english ? '雙語例句' : '例句');
-      const wordFamily = [];
-      let verbForms = [];
-      if (english) {
-        if (!baseForm) reviewFields.push('原形');
-        if (!usageZh) reviewFields.push('使用情境的中文解釋');
-        if (/^(動詞|片語動詞|助動詞)$/.test(partOfSpeech)) {
-          const forms = Array.isArray(card.verbForms) ? card.verbForms.map(value => {
-            const form = sentenceValue(value);
-            return form.length <= 180 ? form : '';
-          }) : [];
-          if (baseForm && forms[0]?.toLowerCase() === baseForm.toLowerCase()) forms[0] = baseForm;
-          if (baseForm && validVerbForms(partOfSpeech, baseForm, forms)) verbForms = forms;
-          else reviewFields.push('動詞三態');
-        }
-        const family = Array.isArray(card.wordFamily) ? card.wordFamily.slice(0, 6) : [];
-        for (const entry of family) {
-          try {
-            const [member] = readWordFamily([{ ...entry, example: formatExample(entry?.example, true) }]);
-            if (!wordFamily.some(existing => existing.word.toLowerCase() === member.word.toLowerCase())) wordFamily.push(member);
-          } catch { /* Keep other verified family entries on this card. */ }
-        }
-        if (wordFamily.length < family.length) reviewFields.push('詞族');
-      }
-      candidates.push({ indexes, exception, card: {
-        start: first.start, end: last.end, word, phrase: word, pronunciation, partOfSpeech, baseForm, meaning, usage, usageZh,
-        wordFamily, verbForms, ...(reviewFields.length ? { reviewFields } : {}),
-        ...(exception ? { exceptionReason } : {}),
-        examples, similar: strings(card.similar, 3), language: assignment.language, cefr: assignment.cefr,
-      } });
     }
-    candidates.sort((a, b) => Number(b.exception) - Number(a.exception) || a.indexes.length - b.indexes.length ||
-      (a.card.reviewFields?.length || 0) - (b.card.reviewFields?.length || 0) || a.card.start - b.card.start);
-    for (const candidate of candidates) {
-      if (candidate.indexes.some(index => covered.has(index))) continue;
-      candidate.indexes.forEach(index => covered.add(index));
-      cards.push(candidate.card);
-    }
-    for (const [index, token] of question.tokens.entries()) {
-      if (covered.has(index)) continue;
-      cards.push({ start: token.start, end: token.end, word: token.text, phrase: token.text, pronunciation: '', partOfSpeech: '',
-        baseForm: '', meaning: '', usage: '', usageZh: '', examples: [], similar: [], wordFamily: [], verbForms: [],
-        language: assignment.language, cefr: assignment.cefr, pendingDetails: true, reviewFields: ['詞義與例句'] });
-    }
+  }
+  return results.map(({ questionId, cards }) => ({ questionId, cards }));
+}
+
+export function mergeVocabularyOutputs(questions, batchOutputs) {
+  const byQuestion = new Map(questions.map(question => [question.id, []]));
+  for (const entry of batchOutputs.flat()) {
+    byQuestion.get(entry.questionId)?.push(...entry.cards);
+  }
+  return questions.map(question => {
+    const cards = byQuestion.get(question.id) || [];
     cards.sort((a, b) => a.start - b.start);
     return { id: question.id, text: question.text, cards };
   });
+}
+
+export async function generateVocabulary(env, ownerId, assignment, questions, requestedBatches = null) {
+  const batches = planVocabularyBatches(assignment, questions, requestedBatches);
+  const outputs = [];
+  for (const batch of batches) {
+    outputs.push(await generateVocabularyBatch(env, ownerId, assignment, batch));
+  }
+  return mergeVocabularyOutputs(questions, outputs);
 }

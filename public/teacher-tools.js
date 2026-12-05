@@ -1,6 +1,102 @@
 const json = body => ({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const optionalNumber = value => value === '' ? null : Number(value);
 
+export function countQuestionWords(text, language) {
+  const source = String(text || '');
+  if (!source.trim()) return 0;
+  if (language === 'en') {
+    return (source.match(/\p{N}+(?:[.,]\p{N}+)+|[\p{L}\p{M}\p{N}]+(?:['’\-][\p{L}\p{M}\p{N}]+)*/gu) || []).length;
+  }
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    return Array.from(new Intl.Segmenter('zh-TW', { granularity: 'word' }).segment(source)).filter(part => part.isWordLike).length;
+  }
+  return source.replace(/\s+/g, '').length;
+}
+
+export function suggestVocabularyTiers(texts, language) {
+  const list = Array.isArray(texts) ? texts : [];
+  const wordCount = list.reduce((sum, text) => sum + countQuestionWords(text, language), 0);
+  const targetPerTier = language === 'en' ? 35 : 45;
+  const suggestedTiers = Math.max(1, Math.min(60, Math.ceil(wordCount / targetPerTier)));
+  return { wordCount, questionCount: list.length, suggestedTiers, targetPerTier };
+}
+
+export function vocabularyTiersPlanner(form, editor) {
+  const box = document.createElement('fieldset');
+  box.className = 'assignment-settings vocabulary-tiers-box';
+  box.innerHTML = `<legend>語塊生成分批設定（Tiers / Queue）</legend>
+    <div class="tier-metrics">
+      <span class="selection-count tier-word-count"></span>
+      <span class="selection-count tier-suggested"></span>
+    </div>
+    <div class="tier-controls">
+      <label>手動輸入分批數量（Tiers / Queue，1–60）
+        <input name="batchCount" class="tier-count-input" type="number" min="1" max="60" value="1" required>
+      </label>
+      <button type="button" class="secondary apply-suggested-tiers">套用建議批數</button>
+    </div>
+    <small class="muted tier-hint"></small>`;
+  form.querySelector('.question-editor').after(box);
+
+  const wordCountBadge = box.querySelector('.tier-word-count');
+  const suggestedBadge = box.querySelector('.tier-suggested');
+  const input = box.querySelector('.tier-count-input');
+  const hint = box.querySelector('.tier-hint');
+  const applyButton = box.querySelector('.apply-suggested-tiers');
+  let manual = false;
+  let lastStats = { wordCount: 0, questionCount: 0, suggestedTiers: 1, targetPerTier: 45 };
+
+  const renderHint = () => {
+    const count = Number(input.value);
+    if (!lastStats.wordCount) {
+      hint.textContent = '輸入題目文字後會自動偵測總字數並計算建議分批數。';
+      return;
+    }
+    if (!Number.isInteger(count) || count < 1 || count > 60) {
+      hint.textContent = '請輸入 1–60 的整數批數。';
+      return;
+    }
+    const avg = Math.max(1, Math.ceil(lastStats.wordCount / count));
+    hint.textContent = `發布後將依序分 ${count} 批（每批約 ${avg} 詞）送出 Gemini 語塊生成請求。`;
+  };
+
+  const update = () => {
+    const texts = editor.read().map(q => q.text);
+    lastStats = suggestVocabularyTiers(texts, form.elements.language.value);
+    wordCountBadge.textContent = `偵測字數：${lastStats.wordCount} 詞（${lastStats.questionCount} 題）`;
+    suggestedBadge.textContent = `建議分批：${lastStats.suggestedTiers} 批（每批約 ${lastStats.targetPerTier} 詞）`;
+    if (!manual) input.value = String(lastStats.suggestedTiers);
+    renderHint();
+  };
+
+  input.addEventListener('input', () => {
+    manual = true;
+    renderHint();
+  });
+  applyButton.onclick = () => {
+    manual = false;
+    update();
+  };
+  form.addEventListener('input', event => {
+    if (event.target.classList?.contains('qtext')) update();
+  });
+  form.elements.language.addEventListener('change', update);
+  const cardsContainer = form.querySelector('.question-cards');
+  if (cardsContainer && typeof MutationObserver === 'function') {
+    new MutationObserver(update).observe(cardsContainer, { childList: true });
+  }
+  update();
+
+  return () => {
+    const count = Number(input.value);
+    if (!Number.isInteger(count) || count < 1 || count > 60) {
+      input.focus();
+      throw new Error('語塊分批數量須為 1–60 的整數。');
+    }
+    return count;
+  };
+}
+
 export function limitsEditor(form, assignment = {}) {
   const box = document.createElement('fieldset');
   box.className = 'assignment-settings';

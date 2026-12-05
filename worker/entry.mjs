@@ -1,15 +1,31 @@
 import { WorkflowEntrypoint } from 'cloudflare:workers';
 import worker, { hash } from './index.mjs';
-import { finishVocabulary, generateAssignmentVocabulary } from './learning.mjs';
+import { generateVocabularyBatch } from './gemini.mjs';
+import { assertVocabularyLease, finishVocabulary, loadVocabularyJob, saveVocabularyJob } from './learning.mjs';
 
 export class VocabularyWorkflow extends WorkflowEntrypoint {
   async run(event, step) {
     const job = event.payload;
     try {
-      return await step.do('Generate and save vocabulary', {
+      const loaded = await step.do('Load vocabulary job', {
         retries: { limit: 0, delay: '1 second' },
-        timeout: '4 minutes',
-      }, () => generateAssignmentVocabulary(this.env, job, hash));
+        timeout: '1 minute',
+      }, () => loadVocabularyJob(this.env, job));
+      const batchOutputs = [];
+      for (let index = 0; index < loaded.batches.length; index++) {
+        const batch = loaded.batches[index];
+        batchOutputs.push(await step.do(`Generate vocabulary batch ${index + 1}/${loaded.batches.length}`, {
+          retries: { limit: 0, delay: '1 second' },
+          timeout: '3 minutes',
+        }, async () => {
+          if (index > 0) await assertVocabularyLease(this.env, job);
+          return generateVocabularyBatch(this.env, job.teacherId, loaded.assignment, batch);
+        }));
+      }
+      return await step.do('Save vocabulary cards', {
+        retries: { limit: 0, delay: '1 second' },
+        timeout: '2 minutes',
+      }, () => saveVocabularyJob(this.env, job, loaded.assignment, loaded.questions, batchOutputs, hash));
     } catch (error) {
       const problem = /assignment_revision_conflict/.test(String(error))
         ? '生成期間作業已有更新，請重新讀取。'

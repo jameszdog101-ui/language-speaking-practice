@@ -1881,6 +1881,53 @@ h2 + form {
 .split-status {
   margin: 10px 0 0;
 }
+.tier-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+}
+.tier-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+}
+.tier-controls label {
+  margin: 0;
+  min-width: 220px;
+}
+.tier-count-input {
+  max-width: 160px;
+}
+.tier-hint {
+  display: block;
+  margin-top: 8px;
+}
+.vocabulary-tier-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: #faf9fe;
+}
+.tier-inline-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.tier-inline-input {
+  width: 72px;
+  margin: 0;
+  padding: 6px 8px;
+}
 .student-folders {
   display: grid;
   gap: 10px;

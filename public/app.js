@@ -10,7 +10,7 @@ import { prepareRecording, MAX_RECORDING_SECONDS } from './recording.js';
 import { VOICE_PROFILES, VOICE_TRANSFORM_VERSION } from "./voice-profiles.js";
 import { openClassroom } from "./classroom.js";
 import { openLocalPractice } from "./local-practice.js";
-import { limitsEditor, questionsEditor, assignmentsPicker, assignmentSplitter, individualAssignments, editGemini } from "./teacher-tools.js";
+import { limitsEditor, questionsEditor, assignmentsPicker, assignmentSplitter, individualAssignments, editGemini, suggestVocabularyTiers, vocabularyTiersPlanner } from "./teacher-tools.js";
 
 const app = document.querySelector("#app");
 const state = {
@@ -786,10 +786,16 @@ function teacherCreate(source) {
   const pick = assignmentsPicker(form, request, esc);
   const editor = questionsEditor(form, request, esc, source, false);
   const splitting = assignmentSplitter(form, request, editor);
+  const readBatchCount = vocabularyTiersPlanner(form, editor);
   const creationKey = crypto.randomUUID();
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (splitting()) return;
+    let batchCount;
+    try { batchCount = readBatchCount(); } catch (error) {
+      form.querySelector("#msg").innerHTML = message(error.message, true);
+      return;
+    }
     const button = form.querySelector('button:not([type])');
     button.disabled = true;
     const f = new FormData(form);
@@ -823,9 +829,13 @@ function teacherCreate(source) {
       }
       const draftRoute = "teacher/assignment/" + encodeURIComponent(a.id);
       try {
-        form.querySelector("#msg").textContent = "草稿已儲存，正在準備題目音檔與語塊卡…";
+        form.querySelector("#msg").textContent = `草稿已儲存，正在準備題目音檔與語塊卡（分 ${batchCount} 批）…`;
         await editor.upload(a.sentences, a.revision, files);
-        const published = await request("/api/teacher/assignments/" + a.id + "/publish", { method: "POST" });
+        const published = await request("/api/teacher/assignments/" + a.id + "/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ batchCount }),
+        });
         if (!form.isConnected) return;
         if (published.published && !published.generating && !published.error) created(a);
         else location.hash = draftRoute;
@@ -884,6 +894,13 @@ async function teacherDetail(id, notice = "") {
         location.hash = "teacher";
       } catch (error) { alert(error.message); trash.disabled = false; }
     };
+    const savedTierStats = suggestVocabularyTiers(a.sentences.map(s => s.text), a.language);
+    const tierControl = document.createElement("div");
+    tierControl.className = "vocabulary-tier-inline";
+    tierControl.hidden = !ownAssignment;
+    tierControl.innerHTML = `<span class="selection-count">偵測 ${savedTierStats.wordCount} 詞 · 建議 ${savedTierStats.suggestedTiers} 批</span><label class="tier-inline-label">分批數 (Tiers)<input type="number" class="tier-inline-input" min="1" max="60" value="${savedTierStats.suggestedTiers}"></label>`;
+    const tierInput = tierControl.querySelector(".tier-inline-input");
+    tierInput.disabled = a.vocabularyGenerating;
     const generate = document.createElement("button");
     generate.type = "button";
     generate.className = "secondary";
@@ -902,7 +919,7 @@ async function teacherDetail(id, notice = "") {
           const status = await request(vocabularyPath);
           if (!detail.isConnected) return;
           if (status.generating) { watchVocabulary(); return; }
-          generate.disabled = false;
+          generate.disabled = tierInput.disabled = false;
           if (isDraft && status.published) { await teacherDetail(id, "作業已發布"); return; }
           if (status.revision === a.revision + 1) a.revision = status.revision;
           if (status.ready) {
@@ -914,33 +931,43 @@ async function teacherDetail(id, notice = "") {
           if (!detail.isConnected) return;
           generationStatus.textContent = "暫時無法查詢語塊進度。";
           if (error.status !== 401 && error.status !== 404) watchVocabulary();
-          else generate.disabled = false;
+          else generate.disabled = tierInput.disabled = false;
         }
       }, 3000);
     }
     if (ownAssignment && a.vocabularyGenerating) watchVocabulary();
     generate.onclick = async () => {
+      const batchCount = Number(tierInput.value);
+      if (!Number.isInteger(batchCount) || batchCount < 1 || batchCount > 60) {
+        generationStatus.textContent = "語塊分批數量須為 1–60 的整數。";
+        tierInput.focus();
+        return;
+      }
       const message = !isDraft && a.vocabularyReady
-        ? "將整份題目送給 Gemini 並使用你的專案配額。新版會取代目前的語塊卡（含手動修改）。已開始的作答及已收藏的卡片保留原版。"
-        : "將已儲存的整份題目送給 Gemini，使用你的專案配額？";
+        ? `將分 ${batchCount} 批（偵測共 ${savedTierStats.wordCount} 詞）送給 Gemini 並使用你的專案配額。新版會取代目前的語塊卡（含手動修改）。已開始的作答及已收藏的卡片保留原版。`
+        : `將已儲存的整份題目分 ${batchCount} 批（偵測共 ${savedTierStats.wordCount} 詞）送給 Gemini，使用你的專案配額？`;
       if (!confirm(message)) return;
-      generate.disabled = true;
-      generationStatus.textContent = "正在送出生成工作…";
+      generate.disabled = tierInput.disabled = true;
+      generationStatus.textContent = `正在送出生成工作（分 ${batchCount} 批）…`;
       try {
         const url = isDraft ? "/api/teacher/assignments/" + encodeURIComponent(id) + "/publish" : vocabularyPath;
-        const result = await request(url, { method: "POST" });
+        const result = await request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ batchCount }),
+        });
         if (!detail.isConnected) return;
-        if (result.published) await teacherDetail(id, isDraft ? "作業已發布" : "語塊卡已建立");
+        if (result.published && (isDraft || !result.generating)) await teacherDetail(id, isDraft ? "作業已發布" : "語塊卡已建立");
         else {
-          generationStatus.textContent = backgroundMessage;
+          generationStatus.textContent = `正在背景分 ${batchCount} 批生成語塊卡，可以離開此頁。`;
           watchVocabulary();
         }
-      } catch (error) { generationStatus.textContent = error.message; generate.disabled = false; }
+      } catch (error) { generationStatus.textContent = error.message; generate.disabled = tierInput.disabled = false; }
     };
     const actions = document.createElement("div");
     actions.className = "actions";
     if (!isDraft) actions.append(demoLink);
-    actions.append(copy, trash, generate, generationStatus);
+    actions.append(copy, trash, tierControl, generate, generationStatus);
     detail.prepend(actions);
     document.querySelectorAll(".detail-tab").forEach((tab) => tab.onclick = () => {
       document.querySelectorAll(".detail-tab").forEach((button) => { const active = button === tab; button.classList.toggle("active", active); button.setAttribute("aria-selected", String(active)); });
