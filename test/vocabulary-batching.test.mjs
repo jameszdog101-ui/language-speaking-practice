@@ -168,3 +168,79 @@ test('manual batchCount partitions questions into requested tiers and matches fr
   assert.throws(() => parseBatchCount(61), /1–60/);
   assert.throws(() => parseBatchCount(2.5), /1–60/);
 });
+
+test('generateVocabulary retries transient 503 and 429 errors and reports HTTP status on persistent failure', async () => {
+  const encryptionKey = 'c'.repeat(64);
+  const env = { GEMINI_ENCRYPTION_KEY: encryptionKey };
+  const sealed = await sealKey(env, 'teacher-retry', 'AQ.TEST_retry_key_000000001');
+  env.DB = {
+    prepare() {
+      return {
+        bind() {
+          return {
+            async first() {
+              return { key_ciphertext: sealed, model: 'gemini-3.5-flash-lite', effort: 'default' };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const questions = [{ id: 'q1', text: 'Hello world.' }];
+  const originalFetch = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = async (_url, options) => {
+    attempts++;
+    if (attempts === 1) return new Response('{}', { status: 503, headers: { 'retry-after': '0' } });
+    if (attempts === 2) return new Response('{}', { status: 429, headers: { 'retry-after': '0' } });
+    const body = JSON.parse(options.body);
+    const payload = JSON.parse(body.contents[0].parts[0].text);
+    return Response.json({
+      candidates: [{
+        finishReason: 'STOP',
+        content: {
+          parts: [{
+            text: JSON.stringify({
+              questions: payload.questions.map(q => ({
+                id: q.id,
+                incompleteTokens: [],
+                cards: q.tokens.map(([index, word]) => makeMockCard(word, index)),
+              })),
+            }),
+          }],
+        },
+      }],
+    });
+  };
+
+  try {
+    const recovered = await generateVocabulary(env, 'teacher-retry', { language: 'en', cefr: 'A2', chunk_size: 'small' }, questions);
+    assert.equal(attempts, 3);
+    assert.equal(recovered[0].cards.length, 2);
+
+    attempts = 0;
+    globalThis.fetch = async () => {
+      attempts++;
+      return new Response('{}', { status: 503, headers: { 'retry-after': '0' } });
+    };
+    await assert.rejects(
+      () => generateVocabulary(env, 'teacher-retry', { language: 'en', cefr: 'A2', chunk_size: 'small' }, questions),
+      /HTTP 503/,
+    );
+    assert.equal(attempts, 4);
+
+    attempts = 0;
+    globalThis.fetch = async () => {
+      attempts++;
+      return Response.json({ error: { message: 'bad param' } }, { status: 400 });
+    };
+    await assert.rejects(
+      () => generateVocabulary(env, 'teacher-retry', { language: 'en', cefr: 'A2', chunk_size: 'small' }, questions),
+      /Google 拒絕請求參數/,
+    );
+    assert.equal(attempts, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

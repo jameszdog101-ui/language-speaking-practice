@@ -52,18 +52,46 @@ function geminiFields(body, existing) {
   return { model, effort, key };
 }
 
+const retryableStatuses = new Set([429, 500, 502, 503, 504]);
+const retryBackoffMs = [2000, 5000, 10000];
+
+function retryDelayMs(reply, attempt) {
+  const header = reply?.headers?.get?.('retry-after');
+  if (header !== null && header !== undefined && header !== '') {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(20000, Math.round(seconds * 1000));
+  }
+  return retryBackoffMs[attempt] ?? retryBackoffMs[retryBackoffMs.length - 1];
+}
+
 async function geminiRequest(path, apiKey, payload) {
+  const maxRetries = payload ? retryBackoffMs.length : 0;
   let reply;
-  try {
-    reply = await fetch(host + path, {
-      method: payload ? 'POST' : 'GET',
-      redirect: 'manual',
-      headers: { 'x-goog-api-key': apiKey, ...(payload && { 'Content-Type': 'application/json' }) },
-      body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.timeout(payload ? 150000 : 12000),
-    });
-  } catch { throw Error('暫時無法連線 Gemini，請稍後重試'); }
-  if (reply.ok) return reply;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      reply = await fetch(host + path, {
+        method: payload ? 'POST' : 'GET',
+        redirect: 'manual',
+        headers: { 'x-goog-api-key': apiKey, ...(payload && { 'Content-Type': 'application/json' }) },
+        body: payload ? JSON.stringify(payload) : undefined,
+        signal: AbortSignal.timeout(payload ? 120000 : 12000),
+      });
+    } catch {
+      if (attempt < Math.min(1, maxRetries)) {
+        await new Promise(resolve => setTimeout(resolve, retryBackoffMs[attempt]));
+        continue;
+      }
+      throw Error('暫時無法連線 Gemini，請稍後重試');
+    }
+    if (reply.ok) return reply;
+    if (attempt < maxRetries && retryableStatuses.has(reply.status)) {
+      const waitMs = retryDelayMs(reply, attempt);
+      await reply.body?.cancel?.().catch(() => {});
+      if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+      continue;
+    }
+    break;
+  }
 
   const { error } = await reply.json().catch(() => ({})) || {};
   const details = Array.isArray(error?.details) ? error.details : [];
@@ -79,12 +107,12 @@ async function geminiRequest(path, apiKey, payload) {
     throw Error('Google 專案需要驗證，或目前的使用地區與方案有存取限制。請到 Google AI Studio 查看專案狀態。');
   if (reply.status === 404) throw Error('Google 專案目前無法使用指定模型。請核對模型 ID，或改用該專案可用的模型。');
   if (reply.status === 403) throw Error('Google 拒絕這個專案的存取。請在 AI Studio 檢查專案狀態、API 權限與金鑰限制。');
-  if (reply.status === 429) throw Error('Gemini 專案配額已達上限，請稍後重試或在 Google AI Studio 查看用量。');
+  if (reply.status === 429) throw Error('Gemini 專案配額已達上限（HTTP 429），請稍後重試或在 Google AI Studio 查看用量。');
   if (reply.status === 400) {
     if (/thinking|budget|reasoning/i.test(message)) throw Error('所選模型不支援這個推理設定，請將「推理程度」設為 default 後重試。');
     throw Error('Google 拒絕請求參數。請核對模型與推理設定。');
   }
-  throw Error('Gemini 暫時無法處理請求，請稍後重試。');
+  throw Error(`Gemini 暫時無法處理請求（HTTP ${reply.status}），請稍後重試。`);
 }
 
 export async function geminiSettings(req, env, teacher, { response, fail, bodyJson }, check = false) {
