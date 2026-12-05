@@ -49,10 +49,10 @@
       }],
       "r2_buckets": [{
         "binding": "AUDIO",
-        "bucket_name": "mandarin-speaking-practice-audio-feature-staging",
-        "preview_bucket_name": "mandarin-speaking-practice-audio-feature-staging"
+        "bucket_name": "language-speaking-practice-audio",
+        "preview_bucket_name": "language-speaking-practice-audio"
       }],
-      "vars": { "APP_ENV": "feature-staging", "OWNER_EMAIL": "jameszdog101@gmail.com" }
+      "vars": { "APP_ENV": "production", "OWNER_EMAIL": "jameszdog101@gmail.com" }
     }
   }
 }
