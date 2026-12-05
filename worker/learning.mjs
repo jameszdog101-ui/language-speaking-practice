@@ -1,5 +1,19 @@
 import { audioResponse } from './audio.mjs';
-import { geminiSettings, generateVocabularyBatch, hasChineseTranslation, mergeVocabularyOutputs, parseBatchCount, planVocabularyBatches, readWordFamily, validVerbForms } from './gemini.mjs';
+import {
+  cardTemplate,
+  geminiSettings,
+  generateVocabularyBatch,
+  hasChineseTranslation,
+  isReusableCard,
+  mergeKnownCards,
+  mergeVocabularyOutputs,
+  normalizeWordKey,
+  parseBatchCount,
+  planVocabularyBatches,
+  readWordFamily,
+  validVerbForms,
+  wordTokens,
+} from './gemini.mjs';
 
 const audioTypes = new Set(['audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/webm', 'audio/aac']);
 const maxAudioBytes = 15 * 1024 * 1024;
@@ -86,11 +100,71 @@ export async function assertVocabularyLease(env, { assignmentId, teacherId, revi
   return assignment;
 }
 
+export async function loadLexiconCards(env, teacherId, assignment, questions, maxEntries = 140) {
+  const keys = [...new Set(questions.flatMap(q =>
+    wordTokens(q.text, assignment.language).map(token => normalizeWordKey(token.text, assignment.language))
+  ).filter(Boolean))];
+  if (!keys.length) return [];
+  try {
+    const { results } = await env.DB.prepare(`SELECT word_key,content,source FROM vocabulary_lexicon
+      WHERE teacher_id=? AND language=? AND cefr=? AND word_key IN (SELECT value FROM json_each(?))
+      ORDER BY CASE WHEN source='teacher' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?`)
+      .bind(teacherId, assignment.language, assignment.cefr, JSON.stringify(keys.slice(0, 500)), maxEntries).all();
+    const list = [];
+    const seen = new Set();
+    for (const row of results) {
+      let parsed;
+      try { parsed = JSON.parse(row.content); } catch { continue; }
+      if (!isReusableCard(parsed)) continue;
+      const sig = `${row.word_key}|${parsed.partOfSpeech}|${parsed.meaning}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      list.push({ refId: `r${list.length + 1}`, wordKey: row.word_key, source: row.source, card: cardTemplate(parsed) });
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+export async function lexiconWrites(env, hash, teacherId, assignment, cards, source = 'generated') {
+  const unique = new Map();
+  for (const card of Array.isArray(cards) ? cards : []) {
+    if (!isReusableCard(card)) continue;
+    const wordKey = normalizeWordKey(card.word, assignment.language);
+    if (!wordKey) continue;
+    const sig = `${wordKey}|${card.partOfSpeech}|${card.meaning}`;
+    if (!unique.has(sig)) unique.set(sig, { wordKey, card: cardTemplate(card) });
+  }
+  if (!unique.size) return [];
+  const now = new Date().toISOString();
+  const records = await Promise.all([...unique.values()].map(async ({ wordKey, card }) => ({
+    id: await hash(JSON.stringify([teacherId, assignment.language, assignment.cefr, wordKey, card.partOfSpeech, card.meaning])),
+    wordKey,
+    partOfSpeech: card.partOfSpeech,
+    meaning: card.meaning,
+    content: JSON.stringify(card),
+  })));
+  const statements = [];
+  for (let offset = 0; offset < records.length; offset += 40) {
+    statements.push(env.DB.prepare(`INSERT INTO vocabulary_lexicon(id,teacher_id,language,cefr,word_key,part_of_speech,meaning,content,source,updated_at)
+      SELECT json_extract(value,'$.id'),?,?,?,json_extract(value,'$.wordKey'),json_extract(value,'$.partOfSpeech'),
+        json_extract(value,'$.meaning'),json_extract(value,'$.content'),?,? FROM json_each(?) WHERE 1
+      ON CONFLICT(teacher_id,language,cefr,word_key,part_of_speech,meaning) DO UPDATE SET
+        content=CASE WHEN vocabulary_lexicon.source='teacher' AND excluded.source!='teacher' THEN vocabulary_lexicon.content ELSE excluded.content END,
+        source=CASE WHEN vocabulary_lexicon.source='teacher' THEN 'teacher' ELSE excluded.source END,
+        updated_at=excluded.updated_at`)
+      .bind(teacherId, assignment.language, assignment.cefr, source, now, JSON.stringify(records.slice(offset, offset + 40))));
+  }
+  return statements;
+}
+
 export async function loadVocabularyJob(env, job) {
   const assignment = await assertVocabularyLease(env, job);
   const { results: questions } = await env.DB.prepare('SELECT id,text FROM sentences WHERE assignment_id=? ORDER BY position')
     .bind(job.assignmentId).all();
-  return { assignment, questions, batches: planVocabularyBatches(assignment, questions, job.batchCount ?? null) };
+  const initialKnownCards = await loadLexiconCards(env, job.teacherId, assignment, questions);
+  return { assignment, questions, batches: planVocabularyBatches(assignment, questions, job.batchCount ?? null), initialKnownCards };
 }
 
 export async function saveVocabularyJob(env, job, assignment, questions, batchOutputs, hash) {
@@ -116,6 +190,7 @@ export async function saveVocabularyJob(env, job, assignment, questions, batchOu
     });
   }
   const cards = await cardWrites(env, hash, { ...assignment, vocabulary_version: version }, output);
+  const lexicon = await lexiconWrites(env, hash, job.teacherId, assignment, output.flatMap(q => q.cards), 'generated');
   const firstCards = assignment.vocabulary_version === 1 ? [env.DB.prepare(`UPDATE sessions AS s
     SET assignment_vocabulary_version=? WHERE assignment_id=? AND assignment_vocabulary_version=1
       AND assignment_language=? AND assignment_cefr=? AND NOT EXISTS (
@@ -128,16 +203,20 @@ export async function saveVocabularyJob(env, job, assignment, questions, batchOu
       vocabulary_job_token=NULL,vocabulary_job_until=NULL,vocabulary_job_error=? WHERE id=?`)
       .bind(version, job.lease, job.revision + 1, pending ? `語塊卡已更新，${pending} 個詞的詳細說明待補。` : null, job.assignmentId),
     ...cards.statements,
+    ...lexicon,
     ...firstCards,
   ]);
   return { published: true, count: cards.count };
 }
 
 export async function generateAssignmentVocabulary(env, job, hash) {
-  const { assignment, questions, batches } = await loadVocabularyJob(env, job);
+  const { assignment, questions, batches, initialKnownCards } = await loadVocabularyJob(env, job);
+  let knownCards = initialKnownCards;
   const batchOutputs = [];
   for (const batch of batches) {
-    batchOutputs.push(await generateVocabularyBatch(env, job.teacherId, assignment, batch));
+    const batchOutput = await generateVocabularyBatch(env, job.teacherId, assignment, batch, knownCards);
+    batchOutputs.push(batchOutput);
+    knownCards = mergeKnownCards(knownCards, batchOutput.flatMap(entry => entry.cards), assignment.language);
   }
   return saveVocabularyJob(env, job, assignment, questions, batchOutputs, hash);
 }
@@ -224,7 +303,7 @@ export async function learningRoutes(req, env, url, h) {
       return fail(`請填寫發音、翻譯、使用情境及 ${required} 個不同的例句。相似詞最多 3 個。`);
     const { results: questions } = await env.DB.prepare('SELECT id,text FROM sentences WHERE assignment_id=? ORDER BY position').bind(assignment.id).all();
     const output = [];
-    let found = false, problem;
+    let found = false, problem, editedCard = null;
     for (const q of questions) {
       const context = await cardsHash(hash, { ...assignment, text: q.text });
       const rows = await env.DB.prepare('SELECT id,content FROM vocabulary_cards WHERE sentence_id=? AND context_hash=? ORDER BY start_offset')
@@ -243,19 +322,22 @@ export async function learningRoutes(req, env, url, h) {
         if (assignment.language === 'en' && (card.baseForm || baseForm || wordFamily.length || verbForms.length || card.reviewFields) &&
           (!baseForm || !validVerbForms(partOfSpeech, baseForm, verbForms)))
           problem = '請填寫原形。動詞的三態須依序為原形、過去式、過去分詞，且第一項須與原形相同。';
-        return { ...card, pronunciation, meaning, usage, partOfSpeech, baseForm, wordFamily, verbForms, usageZh, examples, similar, reviewFields: undefined };
+        editedCard = { ...card, pronunciation, meaning, usage, partOfSpeech, baseForm, wordFamily, verbForms, usageZh, examples, similar, pendingDetails: undefined, reviewFields: undefined };
+        return editedCard;
       });
       output.push({ ...q, cards });
     }
     if (!found) return fail('找不到可編輯的語塊卡', 404);
     if (problem) return fail(problem);
     const cards = await cardWrites(env, hash, { ...assignment, vocabulary_version: assignment.vocabulary_version + 1 }, output);
+    const lexicon = editedCard ? await lexiconWrites(env, hash, account.id, assignment, [editedCard], 'teacher') : [];
     try {
       await env.DB.batch([
         env.DB.prepare(`UPDATE assignments SET vocabulary_version=?,revision=CASE
           WHEN vocabulary_job_until IS NULL OR vocabulary_job_until<=? THEN ? ELSE revision END WHERE id=?`)
           .bind(assignment.vocabulary_version + 1, new Date().toISOString(), assignment.revision + 1, assignment.id),
         ...cards.statements,
+        ...lexicon,
       ]);
     } catch (error) {
       if (/assignment_revision_conflict/.test(String(error))) return fail('作業正在更新，請重新載入後修改', 409);

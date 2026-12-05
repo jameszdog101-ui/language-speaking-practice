@@ -6,7 +6,7 @@ import { submissionRoutes, purgeSubmissions } from './submissions.mjs';
 import { wavDuration, audioResponse } from './audio.mjs';
 import { readLimits, readQuestions, rosterStatements } from './assignment-settings.mjs';
 import { rosterRoutes } from './rosters.mjs';
-import { cardWrites, claimVocabulary, finishVocabulary, learningRoutes, vocabularyStatus } from './learning.mjs';
+import { cardWrites, claimVocabulary, finishVocabulary, learningRoutes, lexiconWrites, loadLexiconCards, vocabularyStatus } from './learning.mjs';
 import { generateVocabulary, parseBatchCount, splitAssignmentText } from './gemini.mjs';
 const MAX_AUDIO = 15 * 1024 * 1024;
 const AUDIO_TYPES = new Set([
@@ -878,8 +878,11 @@ async function api(req, env, url, ctx) {
       try {
         const next = { language, cefr: limits.cefr, chunk_size: limits.chunkSize,
           vocabulary_version: chunkChanged ? vocabularyVersion + 1 : Math.max(2, vocabularyVersion) };
-        const output = await generateVocabulary(env, t.id, next, vocabularyVersion === 1 ? nextQuestions : changedQuestions, batchCount);
+        const targetQuestions = vocabularyVersion === 1 ? nextQuestions : changedQuestions;
+        const initialKnownCards = await loadLexiconCards(env, t.id, next, targetQuestions);
+        const output = await generateVocabulary(env, t.id, next, targetQuestions, batchCount, initialKnownCards);
         changes.push(...(await cardWrites(env, hash, next, output)).statements);
+        changes.push(...(await lexiconWrites(env, hash, t.id, next, output.flatMap(q => q.cards), 'generated')));
         vocabularyVersion = next.vocabulary_version;
       } catch (error) {
         await finishVocabulary(env, a.id, lease, error.message);

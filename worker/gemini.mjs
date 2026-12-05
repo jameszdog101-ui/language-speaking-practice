@@ -164,6 +164,7 @@ const exampleSchema = { type: 'object', properties: { sentence: { type: 'string'
 const cardFields = {
   startToken: { type: 'integer' },
   endToken: { type: 'integer' },
+  reuseId: { type: 'string' },
   exceptionReason: { type: 'string' },
   pronunciation: { type: 'string' },
   partOfSpeech: { type: 'string' },
@@ -195,6 +196,7 @@ Set partOfSpeech to the role of the word or phrase in context, in Traditional Ch
 For English set baseForm to the complete dictionary form of the displayed word or chunk. If it has no inflection, use the word or chunk itself. Use wordFamily for up to six genuine common related forms, prioritizing useful parts of speech different from the displayed word. For example, for beautiful include beauty (名詞) and beautifully (副詞). Each entry needs word, partOfSpeech in Traditional Chinese and one natural CEFR-level English example that uses that exact form, with separate sentence and Traditional Chinese translation fields. Never invent forms and return an empty list if irrelevant. For English verbs provide verbForms in the order [baseForm, simple past, past participle]. Use exactly the same text for baseForm and the first verbForms item. Preserve all particles in phrasal verbs: "showed up" has baseForm "show up" and verbForms ["show up", "showed up", "shown up"]. Keep repeated entries like ["run", "ran", "run"]. For a genuinely defective modal with no past or past participle, use "不適用" for the missing form. Set verbForms to [] for nonverbs. For Mandarin use baseForm only where a useful underlying dictionary form differs from the surface chunk, otherwise use an empty string; use empty wordFamily and verbForms arrays.
 For English questions give KK pronunciation for the whole chunk, its Traditional Chinese meaning in context, a concise English usage note (usage), a Traditional Chinese explanation of that note (usageZh) and three distinct natural English examples. Give each example as an object with separate sentence and Traditional Chinese translation fields, without outer parentheses. Use the same sense in all examples. Adjust vocabulary, syntax and sentence length to the exact CEFR level; keep fields concise. For proper names and brands, examples can be empty if they would sound forced or invent facts.
 For Mandarin questions give tone-marked Hanyu Pinyin for the whole chunk, its contextual English meaning, a brief Traditional Chinese usage note in usage, an empty usageZh, and two distinct Traditional Chinese examples calibrated to the selected Mandarin CEFR level, with the sentence populated and translation empty. Examples can be empty for proper names when appropriate.
+When knownCards is provided as [id, word, partOfSpeech, meaning] tuples, reuse a matching entry whenever a word or chunk in the current batch has the exact same word (case-insensitive for English) and the exact same contextual partOfSpeech and meaning: set reuseId to that id and leave all descriptive string fields empty "" and array fields empty []. Only reuse when the contextual sense and grammar truly match (for example, never reuse a demonstrative "that" for a relative pronoun "that", and never skip forming a meaningful collocation or phrasal verb just to reuse a single word). When creating a new card, set reuseId to "".
 Return up to three useful near-synonyms or substitutions in the original language at the selected level; use an empty list if none fits. Produce only the requested schema.`;
 
 function exampleParts(example) {
@@ -417,7 +419,73 @@ export function planVocabularyBatches(assignment, questions, requestedBatches = 
   return batches;
 }
 
-function parseQuestionCards(assignment, maxChunkWords, question, result) {
+export function normalizeWordKey(word, language) {
+  const cleaned = String(word || '').trim();
+  return language === 'en' ? cleaned.toLowerCase() : cleaned;
+}
+
+export function isReusableCard(card) {
+  return Boolean(card && !card.pendingDetails && !card.reviewFields?.length &&
+    card.word && card.meaning && card.pronunciation && card.usage && card.partOfSpeech);
+}
+
+export function cardTemplate(card) {
+  return {
+    word: card.word,
+    phrase: card.word,
+    pronunciation: card.pronunciation,
+    partOfSpeech: card.partOfSpeech,
+    baseForm: card.baseForm || '',
+    meaning: card.meaning,
+    usage: card.usage,
+    usageZh: card.usageZh || '',
+    wordFamily: Array.isArray(card.wordFamily) ? card.wordFamily : [],
+    verbForms: Array.isArray(card.verbForms) ? card.verbForms : [],
+    examples: Array.isArray(card.examples) ? card.examples : [],
+    similar: Array.isArray(card.similar) ? card.similar : [],
+    language: card.language,
+    cefr: card.cefr,
+    ...(card.exceptionReason ? { exceptionReason: card.exceptionReason } : {}),
+  };
+}
+
+export function mergeKnownCards(existing, newCards, language, maxTotal = 200) {
+  const list = Array.isArray(existing) ? [...existing] : [];
+  const seen = new Set(list.map(entry => `${entry.wordKey}|${entry.card.partOfSpeech}|${entry.card.meaning}`));
+  let nextNum = list.length + 1;
+  for (const card of Array.isArray(newCards) ? newCards : []) {
+    if (!isReusableCard(card)) continue;
+    const wordKey = normalizeWordKey(card.word, language);
+    if (!wordKey) continue;
+    const sig = `${wordKey}|${card.partOfSpeech}|${card.meaning}`;
+    if (seen.has(sig)) continue;
+    if (list.length >= maxTotal) break;
+    seen.add(sig);
+    list.push({ refId: `r${nextNum++}`, wordKey, source: 'generated', card: cardTemplate(card) });
+  }
+  return list;
+}
+
+export function selectKnownCardsForBatch(knownCards, batch, language, maxEntries = 80) {
+  if (!Array.isArray(knownCards) || !knownCards.length) return [];
+  const tokenSet = new Set();
+  const batchTexts = [];
+  for (const slice of batch) {
+    batchTexts.push(language === 'en' ? slice.text.toLowerCase() : slice.text);
+    for (const token of slice.tokens) tokenSet.add(normalizeWordKey(token.text, language));
+  }
+  const combined = batchTexts.join('\n');
+  const matched = [];
+  for (const entry of knownCards) {
+    if (tokenSet.has(entry.wordKey) || (entry.wordKey.includes(' ') && combined.includes(entry.wordKey))) {
+      matched.push(entry);
+      if (matched.length >= maxEntries) break;
+    }
+  }
+  return matched;
+}
+
+function parseQuestionCards(assignment, maxChunkWords, question, result, knownCardMap = new Map()) {
   const candidates = [], cards = [];
   const english = assignment.language === 'en';
   const examplesCount = english ? 3 : 2;
@@ -438,11 +506,37 @@ function parseQuestionCards(assignment, maxChunkWords, question, result) {
       card.startToken > card.endToken || last.end - first.start > 180)
       continue;
     const word = question.text.slice(first.start, last.end);
+    const length = card.endToken - card.startToken + 1;
+    const indexes = [];
+    for (let index = card.startToken; index <= card.endToken; index++) {
+      if (index > card.startToken && sentenceBoundary.test(question.text.slice(question.tokens[index - 1].end, question.tokens[index].start))) break;
+      indexes.push(index);
+    }
+    if (indexes.length !== length || indexes.some(index => covered.has(index))) continue;
     const field = (name, limit) => typeof card?.[name] === 'string' ? card[name].trim().slice(0, limit) : '';
+    const reuseId = field('reuseId', 32);
+    if (reuseId && knownCardMap.has(reuseId)) {
+      const reused = knownCardMap.get(reuseId);
+      if (reused && normalizeWordKey(word, assignment.language) === reused.wordKey) {
+        const template = reused.card;
+        const exception = Boolean(template.exceptionReason) && length > maxChunkWords && length <= 8;
+        if (length <= maxChunkWords || exception) {
+          candidates.push({ indexes, exception, card: {
+            ...cardTemplate(template),
+            start: first.start + question.offset,
+            end: last.end + question.offset,
+            word,
+            phrase: word,
+            language: assignment.language,
+            cefr: assignment.cefr,
+          } });
+          continue;
+        }
+      }
+    }
     const meaning = field('meaning', 350), pronunciation = field('pronunciation', 180), usage = field('usage', 350);
     const rawPartOfSpeech = field('partOfSpeech', 80);
     const partOfSpeech = english && rawPartOfSpeech === '動詞片語' ? '片語動詞' : rawPartOfSpeech;
-    const length = card.endToken - card.startToken + 1;
     const exceptionReason = field('exceptionReason', 180);
     const exception = length > maxChunkWords && length <= 8 &&
       /^(慣用語|片語動詞|專有名詞)$/u.test(partOfSpeech) &&
@@ -450,12 +544,6 @@ function parseQuestionCards(assignment, maxChunkWords, question, result) {
       /固定|慣用|專有|正式|全名|拆開|拆分|不可分|約定俗成/u.test(exceptionReason);
     if ((length > maxChunkWords && !exception) || /子句|從句|完整句/u.test(partOfSpeech)) continue;
     if (!meaning || !pronunciation || !usage || !partOfSpeech) continue;
-    const indexes = [];
-    for (let index = card.startToken; index <= card.endToken; index++) {
-      if (index > card.startToken && sentenceBoundary.test(question.text.slice(question.tokens[index - 1].end, question.tokens[index].start))) break;
-      indexes.push(index);
-    }
-    if (indexes.length !== length || indexes.some(index => covered.has(index))) continue;
     const baseForm = field('baseForm', 180);
     const usageTranslation = field('usageZh', 350);
     const usageZh = /\p{Script=Han}/u.test(usageTranslation) ? usageTranslation : '';
@@ -511,25 +599,33 @@ function parseQuestionCards(assignment, maxChunkWords, question, result) {
   return { questionId: question.questionId, cards, coveredCount: covered.size };
 }
 
-async function requestBatchCards(env, ownerId, assignment, maxChunkWords, batch) {
-  const payload = JSON.stringify({ language: assignment.language, cefr: assignment.cefr, maxChunkWords,
+async function requestBatchCards(env, ownerId, assignment, maxChunkWords, batch, knownCards = []) {
+  const relevant = selectKnownCardsForBatch(knownCards, batch, assignment.language);
+  const knownCardMap = new Map(relevant.map(entry => [entry.refId, entry]));
+  const body = {
+    language: assignment.language,
+    cefr: assignment.cefr,
+    maxChunkWords,
+    ...(relevant.length ? { knownCards: relevant.map(entry => [entry.refId, entry.card.word, entry.card.partOfSpeech, entry.card.meaning]) } : {}),
     questions: batch.map(q => ({ id: q.id, text: q.text, lastToken: q.tokens.length - 1,
-      tokens: q.tokens.map((token, index) => [index, token.text]) })) });
+      tokens: q.tokens.map((token, index) => [index, token.text]) })),
+  };
+  const payload = JSON.stringify(body);
   if (payload.length > 90000) throw Error('作業內容超過單次生成範圍，請減少每份作業的文字量');
   const output = await generateJSON(env, ownerId, instructions, payload, schema, 'Gemini 回傳不完整，原有單字卡已保留');
   if (!Array.isArray(output?.questions))
     throw Error('Gemini 回傳的題目不完整，請重試');
   return batch.map(question => parseQuestionCards(assignment, maxChunkWords, question,
-    output.questions.find(q => q?.id === question.id)));
+    output.questions.find(q => q?.id === question.id), knownCardMap));
 }
 
-export async function generateVocabularyBatch(env, ownerId, assignment, batch) {
+export async function generateVocabularyBatch(env, ownerId, assignment, batch, knownCards = []) {
   const maxChunkWords = chunkSizes[assignment.chunk_size] ?? chunkSizes.small;
-  const results = await requestBatchCards(env, ownerId, assignment, maxChunkWords, batch);
+  const results = await requestBatchCards(env, ownerId, assignment, maxChunkWords, batch, knownCards);
   if (batch.length > 1) {
     for (let index = 0; index < batch.length; index++) {
       if (batch[index].tokens.length > 0 && results[index].coveredCount === 0) {
-        const [retried] = await requestBatchCards(env, ownerId, assignment, maxChunkWords, [batch[index]]);
+        const [retried] = await requestBatchCards(env, ownerId, assignment, maxChunkWords, [batch[index]], knownCards);
         if (retried.coveredCount > 0) results[index] = retried;
       }
     }
@@ -549,11 +645,14 @@ export function mergeVocabularyOutputs(questions, batchOutputs) {
   });
 }
 
-export async function generateVocabulary(env, ownerId, assignment, questions, requestedBatches = null) {
+export async function generateVocabulary(env, ownerId, assignment, questions, requestedBatches = null, initialKnownCards = []) {
   const batches = planVocabularyBatches(assignment, questions, requestedBatches);
+  let knownCards = Array.isArray(initialKnownCards) ? [...initialKnownCards] : [];
   const outputs = [];
   for (const batch of batches) {
-    outputs.push(await generateVocabularyBatch(env, ownerId, assignment, batch));
+    const batchOutput = await generateVocabularyBatch(env, ownerId, assignment, batch, knownCards);
+    outputs.push(batchOutput);
+    knownCards = mergeKnownCards(knownCards, batchOutput.flatMap(entry => entry.cards), assignment.language);
   }
   return mergeVocabularyOutputs(questions, outputs);
 }

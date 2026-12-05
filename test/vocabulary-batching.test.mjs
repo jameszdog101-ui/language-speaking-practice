@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile, readdir } from 'node:fs/promises';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { generateVocabulary, mergeVocabularyOutputs, parseBatchCount, planVocabularyBatches, sealKey, wordTokens } from '../worker/gemini.mjs';
+import { lexiconWrites, loadLexiconCards } from '../worker/learning.mjs';
 import { countQuestionWords, suggestVocabularyTiers } from '../public/teacher-tools.js';
 
 function makeMockCard(word, index) {
@@ -242,5 +245,149 @@ test('generateVocabulary retries transient 503 and 429 errors and reports HTTP s
     assert.equal(attempts, 1);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 1: generateVocabulary reuses repeated words across batches via reuseId while preserving context and rejecting mismatches', async () => {
+  const encryptionKey = 'd'.repeat(64);
+  const env = { GEMINI_ENCRYPTION_KEY: encryptionKey };
+  const sealed = await sealKey(env, 'teacher-reuse', 'AQ.TEST_reuse_key_00000001');
+  env.DB = {
+    prepare() {
+      return {
+        bind() {
+          return {
+            async first() {
+              return { key_ciphertext: sealed, model: 'gemini-3.6-flash', effort: 'default' };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const questions = [
+    { id: 'q1', text: 'The smart toy helps Edward.' },
+    { id: 'q2', text: 'Edward loves the toy that talks.' },
+  ];
+
+  const payloads = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    const payload = JSON.parse(body.contents[0].parts[0].text);
+    payloads.push(payload);
+    const knownByWord = new Map((payload.knownCards || []).map(([refId, word]) => [word.toLowerCase(), refId]));
+    const responseQuestions = payload.questions.map(q => ({
+      id: q.id,
+      incompleteTokens: [],
+      cards: q.tokens.map(([index, word]) => {
+        const lower = word.toLowerCase();
+        if (payloads.length === 2 && knownByWord.has(lower)) {
+          return {
+            startToken: index,
+            endToken: index,
+            reuseId: knownByWord.get(lower),
+            exceptionReason: '',
+            pronunciation: '',
+            partOfSpeech: '',
+            baseForm: '',
+            wordFamily: [],
+            verbForms: [],
+            meaning: '',
+            usage: '',
+            usageZh: '',
+            examples: [],
+            similar: [],
+          };
+        }
+        if (payloads.length === 2 && lower === 'talks' && knownByWord.has('the')) {
+          return {
+            ...makeMockCard(word, index),
+            reuseId: knownByWord.get('the'),
+          };
+        }
+        return { ...makeMockCard(word, index), reuseId: '' };
+      }),
+    }));
+    return Response.json({
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({ questions: responseQuestions }) }] } }],
+    });
+  };
+
+  try {
+    const output = await generateVocabulary(env, 'teacher-reuse', { language: 'en', cefr: 'A2', chunk_size: 'small' }, questions, 2);
+    assert.equal(payloads.length, 2);
+    assert.equal(payloads[0].knownCards, undefined);
+    assert.ok(Array.isArray(payloads[1].knownCards));
+    const knownWords = payloads[1].knownCards.map(([, word]) => word.toLowerCase()).sort();
+    assert.deepEqual(knownWords, ['edward', 'the', 'toy']);
+
+    const q2Cards = output[1].cards;
+    const reusedThe = q2Cards.find(c => c.word === 'the');
+    assert.equal(reusedThe.meaning, 'The 的中文意思');
+    assert.equal(reusedThe.word, 'the');
+    assert.equal(questions[1].text.slice(reusedThe.start, reusedThe.end), 'the');
+    assert.equal(reusedThe.examples.length, 3);
+
+    const freshThat = q2Cards.find(c => c.word === 'that');
+    assert.equal(freshThat.meaning, 'that 的中文意思');
+
+    const mismatchedTalks = q2Cards.find(c => c.word === 'talks');
+    assert.equal(mismatchedTalks.meaning, 'talks 的中文意思', 'mismatched reuseId must not overwrite with "the"');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 2: vocabulary_lexicon caches across assignments, respects CEFR/teacher isolation, and prioritizes teacher edits', async () => {
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    modules: true,
+    script: 'export default { fetch() { return new Response("ok"); } }',
+    compatibilityDate: '2026-10-13',
+    d1Databases: ['DB'],
+  }));
+  try {
+    const db = await mf.getD1Database('DB');
+    for (const file of (await readdir('migrations')).filter(x => x.endsWith('.sql')).sort()) {
+      const sql = await readFile(`migrations/${file}`, 'utf8');
+      for (const [, statement] of sql.matchAll(/\s*(CREATE TRIGGER[\s\S]+?\bEND\s*;|[^;]+;)/gi)) {
+        await db.prepare(statement).run();
+      }
+    }
+    const now = new Date().toISOString();
+    await db.prepare('INSERT INTO teachers(id,email,display_name,password_hash,password_salt,created_at) VALUES(?,?,?,?,?,?)')
+      .bind('t1', 't1@test.local', 'T1', 'h', 's', now).run();
+    await db.prepare('INSERT INTO teachers(id,email,display_name,password_hash,password_salt,created_at) VALUES(?,?,?,?,?,?)')
+      .bind('t2', 't2@test.local', 'T2', 'h', 's', now).run();
+
+    const env = { DB: db };
+    const hash = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))),
+      b => b.toString(16).padStart(2, '0')).join('');
+    const assignmentA2 = { language: 'en', cefr: 'A2' };
+    const generatedCard = {
+      word: 'however', phrase: 'however', pronunciation: '[haʊˈɛvɚ]', partOfSpeech: '副詞',
+      baseForm: 'however', meaning: '然而', usage: 'AI usage note', usageZh: 'AI 使用說明',
+      wordFamily: [], verbForms: [],
+      examples: ['A（甲）', 'B（乙）', 'C（丙）'], similar: ['yet'], language: 'en', cefr: 'A2',
+    };
+    const teacherCard = { ...generatedCard, usage: 'Teacher curated usage note' };
+
+    await db.batch(await lexiconWrites(env, hash, 't1', assignmentA2, [generatedCard], 'generated'));
+    await db.batch(await lexiconWrites(env, hash, 't1', assignmentA2, [teacherCard], 'teacher'));
+    await db.batch(await lexiconWrites(env, hash, 't1', assignmentA2, [generatedCard], 'generated'));
+
+    const loadedA2 = await loadLexiconCards(env, 't1', assignmentA2, [{ id: 'q1', text: 'However, it is great.' }]);
+    assert.equal(loadedA2.length, 1);
+    assert.equal(loadedA2[0].source, 'teacher');
+    assert.equal(loadedA2[0].card.usage, 'Teacher curated usage note', 'generated write must not overwrite teacher edit');
+
+    const loadedB1 = await loadLexiconCards(env, 't1', { language: 'en', cefr: 'B1' }, [{ id: 'q1', text: 'However, it is great.' }]);
+    assert.equal(loadedB1.length, 0, 'lexicon must isolate by CEFR');
+
+    const loadedOtherTeacher = await loadLexiconCards(env, 't2', assignmentA2, [{ id: 'q1', text: 'However, it is great.' }]);
+    assert.equal(loadedOtherTeacher.length, 0, 'lexicon must isolate by teacher');
+  } finally {
+    await mf.dispose();
   }
 });
