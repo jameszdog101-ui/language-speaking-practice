@@ -1,0 +1,5 @@
+README.md
+.env
+*.log
+.git
+deploy-cloudrun.mjs

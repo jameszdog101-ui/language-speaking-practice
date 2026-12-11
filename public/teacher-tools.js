@@ -137,6 +137,8 @@ export function limitsEditor(form, assignment = {}) {
 export function questionsEditor(root, request, esc, assignment, isPublished) {
   const questions = root.querySelector('.question-cards');
   let dragged;
+  let chineseMode = false;
+  let singlePinyinHandler = null;
   const update = () => [...questions.children].forEach((card, index, cards) => {
     card.querySelector('.question-order').textContent = `題目 ${index + 1}`;
     card.querySelector('.move-up').disabled = index === 0;
@@ -165,7 +167,7 @@ export function questionsEditor(root, request, esc, assignment, isPublished) {
     card.dataset.id = isPublished ? question.id || '' : '';
     card.innerHTML = `<div class="row"><b class="question-order"></b><div class="question-order-controls"><span class="question-grip" draggable="true" title="拖曳調整題目順序" aria-hidden="true">⠿</span><button type="button" class="secondary move-up">上移</button><button type="button" class="secondary move-down">下移</button>${card.dataset.id ? '' : '<button type="button" class="danger remove">移除</button>'}</div></div>
       <label>朗讀文字<textarea class="qtext notranslate" translate="no" required rows="2">${esc(question.text || '')}</textarea></label>
-      <label>拼音／發音提示<input class="qpinyin notranslate" translate="no" value="${esc(question.pinyin || '')}"></label>
+      <div class="pinyin-field-wrap"><div class="pinyin-field-head"><span class="pinyin-field-label">拼音／發音提示</span><button type="button" class="secondary qpinyin-single" ${chineseMode ? '' : 'hidden'}>重算此題拼音</button></div><input class="qpinyin notranslate" translate="no" aria-label="拼音／發音提示" value="${esc(question.pinyin || '')}"><p class="qpinyin-note muted" hidden></p></div>
       <div class="row"><label>本題錄音上限（秒）<input class="qseconds question-override" type="number" min="1" max="180" placeholder="沿用整份預設" value="${override.recordingSeconds ?? ''}"></label>
       <label>本題錄製次數<input class="qattempts question-override" type="number" min="1" max="10" placeholder="沿用整份預設" value="${override.maxAttempts ?? ''}"></label></div>
       <label>題目朗讀音檔（選填）<input class="qaudio" type="file" accept="audio/*"></label>`;
@@ -179,6 +181,7 @@ export function questionsEditor(root, request, esc, assignment, isPublished) {
     grip.ondragend = () => { dragged = null; };
     card.querySelector('.move-up').onclick = () => { card.previousElementSibling?.before(card); update(); };
     card.querySelector('.move-down').onclick = () => { card.nextElementSibling?.after(card); update(); };
+    card.querySelector('.qpinyin-single').onclick = () => singlePinyinHandler?.(card);
     const remove = card.querySelector('.remove');
     if (remove) remove.onclick = () => { card.remove(); update(); };
     questions.append(card);
@@ -196,6 +199,35 @@ export function questionsEditor(root, request, esc, assignment, isPublished) {
     replaceWithText(texts) {
       questions.replaceChildren();
       texts.forEach(text => add({ text }));
+    },
+    setChineseMode(enabled) {
+      chineseMode = Boolean(enabled);
+      [...questions.children].forEach(card => {
+        const button = card.querySelector('.qpinyin-single');
+        if (button) button.hidden = !chineseMode;
+        if (!chineseMode) {
+          const note = card.querySelector('.qpinyin-note');
+          if (note) { note.textContent = ''; note.hidden = true; }
+        }
+      });
+    },
+    onSinglePinyin(handler) {
+      singlePinyinHandler = handler;
+    },
+    setPinyin(index, pinyin, noteText = '') {
+      const card = questions.children[index];
+      if (!card) return;
+      const input = card.querySelector('.qpinyin');
+      if (input) input.value = pinyin;
+      const note = card.querySelector('.qpinyin-note');
+      if (note) {
+        const trimmed = String(noteText || '').trim();
+        note.textContent = trimmed ? `覆核備註：${trimmed}` : '';
+        note.hidden = !trimmed;
+      }
+    },
+    indexOf(card) {
+      return [...questions.children].indexOf(card);
     },
     read: () => [...questions.children].map(card => ({
       id: card.dataset.id || undefined,
@@ -300,6 +332,114 @@ export function assignmentSplitter(form, request, editor) {
       busy = box.disabled = publish.disabled = questionArea.inert = false;
     }
   };
+  return () => busy;
+}
+
+export function pinyinGenerator(form, request, editor) {
+  const box = document.createElement('fieldset');
+  box.className = 'assignment-settings pinyin-generator';
+  box.innerHTML = `<legend>AI 一鍵生成拼音（中文課）</legend>
+    <div class="pinyin-options">
+      <label>發音地區規範
+        <select class="pinyin-locale">
+          <option value="zh-TW" selected>台灣華語（教育部審訂音・漢語拼音）</option>
+          <option value="zh-CN">大陸普通話（規範辭書・漢語拼音）</option>
+        </select>
+      </label>
+      <label>帶入模式
+        <select class="pinyin-mode">
+          <option value="surface" selected>實際讀音（連讀變調・口語推薦）</option>
+          <option value="citation">本調拼音（正詞法）</option>
+        </select>
+      </label>
+    </div>
+    <label class="check"><input type="checkbox" class="pinyin-only-empty">僅補齊目前空白的拼音欄位</label>
+    <div class="pinyin-actions">
+      <button type="button" class="secondary pinyin-run">✦ 一鍵生成全部題目拼音</button>
+      <small class="muted">依語境處理多音字、輕聲、兒化與變調，使用你的 Gemini 設定與專案配額。</small>
+    </div>
+    <p class="pinyin-status" role="status"></p>`;
+  const questionArea = form.querySelector('.question-editor');
+  questionArea.before(box);
+  const publish = form.querySelector('button:not([type])');
+  const localeField = box.querySelector('.pinyin-locale');
+  const modeField = box.querySelector('.pinyin-mode');
+  const onlyEmptyField = box.querySelector('.pinyin-only-empty');
+  const run = box.querySelector('.pinyin-run');
+  const status = box.querySelector('.pinyin-status');
+  const languageField = form.elements.language;
+  let busy = false;
+
+  const syncVisibility = () => {
+    const isChinese = languageField?.value === 'zh-TW';
+    box.hidden = !isChinese;
+    editor.setChineseMode(isChinese);
+  };
+  languageField?.addEventListener('change', syncVisibility);
+  syncVisibility();
+
+  async function runForTargets(targets, label) {
+    if (busy || publish.disabled || languageField?.value !== 'zh-TW') return;
+    const splitter = form.querySelector('.assignment-splitter');
+    const locale = localeField.value;
+    const mode = modeField.value;
+    busy = box.disabled = publish.disabled = questionArea.inert = true;
+    if (splitter) splitter.disabled = true;
+    status.textContent = `正在生成${label}拼音…`;
+    try {
+      const { items } = await request('/api/teacher/assignments/pinyin', {
+        method: 'POST',
+        ...json({ language: 'zh-TW', locale, questions: targets.map(t => t.text) }),
+      });
+      if (!form.isConnected) return;
+      let noteCount = 0;
+      items.forEach((item, pos) => {
+        const target = targets[pos];
+        if (!target) return;
+        const value = mode === 'surface' ? item.surface : item.citation;
+        if (item.notes) noteCount++;
+        editor.setPinyin(target.index, value, item.notes);
+      });
+      const localeLabel = locale === 'zh-CN' ? '大陸普通話' : '台灣華語';
+      const modeLabel = mode === 'surface' ? '實際讀音' : '本調';
+      status.textContent = `已更新 ${targets.length} 題${modeLabel}拼音（${localeLabel}）${noteCount ? `，其中 ${noteCount} 題有覆核備註` : ''}。`;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      busy = box.disabled = publish.disabled = questionArea.inert = false;
+      if (splitter) splitter.disabled = false;
+    }
+  }
+
+  run.onclick = async () => {
+    if (busy || publish.disabled) return;
+    const all = editor.read();
+    const onlyEmpty = onlyEmptyField.checked;
+    const targets = all
+      .map((q, index) => ({ index, text: q.text.trim(), pinyin: q.pinyin.trim() }))
+      .filter(q => q.text && (!onlyEmpty || !q.pinyin));
+    if (!targets.length) {
+      status.textContent = all.some(q => q.text.trim())
+        ? '所有題目皆已有拼音。若要重新生成，請取消勾選「僅補齊目前空白的拼音欄位」。'
+        : '請先在下方輸入中文朗讀文字。';
+      return;
+    }
+    if (!onlyEmpty && targets.some(q => q.pinyin) && !confirm('將會覆寫目前已填寫的拼音／發音提示。確定繼續？')) return;
+    await runForTargets(targets, ` ${targets.length} 題`);
+  };
+
+  editor.onSinglePinyin(async card => {
+    const index = editor.indexOf(card);
+    if (index < 0) return;
+    const text = card.querySelector('.qtext')?.value.trim() || '';
+    if (!text) {
+      status.textContent = `第 ${index + 1} 題朗讀文字為空，請先輸入文字。`;
+      card.querySelector('.qtext')?.focus();
+      return;
+    }
+    await runForTargets([{ index, text }], `第 ${index + 1} 題`);
+  });
+
   return () => busy;
 }
 

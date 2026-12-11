@@ -10,7 +10,7 @@ import { prepareRecording, MAX_RECORDING_SECONDS } from './recording.js';
 import { VOICE_PROFILES, VOICE_TRANSFORM_VERSION } from "./voice-profiles.js";
 import { openClassroom } from "./classroom.js";
 import { openLocalPractice } from "./local-practice.js";
-import { limitsEditor, questionsEditor, assignmentsPicker, assignmentSplitter, individualAssignments, editGemini, suggestVocabularyTiers, vocabularyTiersPlanner } from "./teacher-tools.js";
+import { limitsEditor, questionsEditor, assignmentsPicker, assignmentSplitter, pinyinGenerator, individualAssignments, editGemini, suggestVocabularyTiers, vocabularyTiersPlanner } from "./teacher-tools.js";
 
 const app = document.querySelector("#app");
 const state = {
@@ -786,11 +786,12 @@ function teacherCreate(source) {
   const pick = assignmentsPicker(form, request, esc);
   const editor = questionsEditor(form, request, esc, source, false);
   const splitting = assignmentSplitter(form, request, editor);
+  const generatingPinyin = pinyinGenerator(form, request, editor);
   const readBatchCount = vocabularyTiersPlanner(form, editor);
   const creationKey = crypto.randomUUID();
   form.onsubmit = async (event) => {
     event.preventDefault();
-    if (splitting()) return;
+    if (splitting() || generatingPinyin()) return;
     let batchCount;
     try { batchCount = readBatchCount(); } catch (error) {
       form.querySelector("#msg").innerHTML = message(error.message, true);
@@ -980,8 +981,10 @@ async function teacherDetail(id, notice = "") {
     const limits = limitsEditor(form, a);
     const pick = assignmentsPicker(form, request, esc, a.recipientIds, a.id);
     const editor = questionsEditor(form, request, esc, a, true);
+    const generatingPinyin = pinyinGenerator(form, request, editor);
     form.onsubmit = async (e) => {
       e.preventDefault();
+      if (generatingPinyin()) return;
       const f = new FormData(form), status = form.querySelector("#scheduleMsg");
       const files = editor.files();
       const button = form.querySelector('button:not([type])');

@@ -1881,6 +1881,55 @@ h2 + form {
 .split-status {
   margin: 10px 0 0;
 }
+.pinyin-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.pinyin-options label {
+  margin: 0;
+}
+.pinyin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 10px;
+}
+.pinyin-status {
+  margin: 10px 0 0;
+}
+.pinyin-field-wrap {
+  margin: 10px 0;
+}
+.pinyin-field-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.pinyin-field-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.qpinyin-single {
+  padding: 4px 10px;
+  font-size: 13px;
+  min-height: 30px;
+}
+.qpinyin-note {
+  margin: 6px 0 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--teal);
+  border-radius: 6px;
+  background: rgba(13, 148, 136, 0.07);
+  font-size: 13px;
+  color: var(--ink);
+}
 .tier-metrics {
   display: flex;
   flex-wrap: wrap;

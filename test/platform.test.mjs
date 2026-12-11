@@ -42,6 +42,22 @@ test('student accounts, ownership, feedback snapshots, ranges and submission tra
         const starts = input.count === 2 ? [2] : [2, 2];
         return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({ starts }) }] } }] });
       }
+      if (input.locale && Array.isArray(input.questions)) {
+        assert.match(body.systemInstruction.parts[0].text, /mandarin-pinyin-transcriber/);
+        const items = input.questions.flatMap(([index, text]) => {
+          if (text === '缺漏測試') return [];
+          if (text === '垃圾') {
+            return [{
+              index,
+              citation: input.locale === 'zh-TW' ? 'lèsè' : 'lājī',
+              surface: input.locale === 'zh-TW' ? 'lèsè' : 'lājī',
+              notes: input.locale === 'zh-TW' ? '台灣教育部審訂音為 lèsè' : '大陸普通話規範音為 lājī',
+            }];
+          }
+          return [{ index, citation: 'Nǐ hǎo.', surface: 'Ní hǎo.', notes: '「你好」為三聲連讀變調' }];
+        });
+        return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({ items }) }] } }] });
+      }
       generationRequests++;
       if (generationGate) await generationGate;
       const english = input.language === 'en';
@@ -288,6 +304,25 @@ test('student accounts, ownership, feedback snapshots, ranges and submission tra
     assert.deepEqual((await post(splitPath, tc, passage)).data, { questions: ['First sentence.', '“Second sentence.”'] });
     assert.match((await post(splitPath, tc, { ...passage, count: 3 })).data.error, /分題位置無效/);
     assert.match((await post(splitPath, tc, { ...passage, count: 5 })).data.error, /字詞少於指定題數/);
+    const pinyinPath = '/api/teacher/assignments/pinyin';
+    const pinyinReq = { language: 'zh-TW', locale: 'zh-TW', questions: ['你好。', '垃圾'] };
+    assert.equal((await post(pinyinPath, undefined, pinyinReq)).res.status, 401);
+    assert.equal((await call(pinyinPath, { cookie: tc, method: 'POST', body: pinyinReq, headers: { origin: 'https://other.example' } })).res.status, 403);
+    assert.equal((await post(pinyinPath, tc, { ...pinyinReq, language: 'en' })).res.status, 422);
+    assert.match((await post(pinyinPath, tc, { ...pinyinReq, language: 'en' })).data.error, /中文課/);
+    assert.match((await post(pinyinPath, tc, { ...pinyinReq, locale: 'ja' })).data.error, /發音地區規範/);
+    assert.match((await post(pinyinPath, tc, { ...pinyinReq, questions: [''] })).data.error, /不得留白/);
+    assert.match((await post(pinyinPath, other, pinyinReq)).data.error, /Gemini API Key/);
+    assert.deepEqual((await post(pinyinPath, tc, pinyinReq)).data, {
+      items: [
+        { index: 0, citation: 'Nǐ hǎo.', surface: 'Ní hǎo.', notes: '「你好」為三聲連讀變調' },
+        { index: 1, citation: 'lèsè', surface: 'lèsè', notes: '台灣教育部審訂音為 lèsè' },
+      ],
+    });
+    assert.deepEqual((await post(pinyinPath, tc, { ...pinyinReq, locale: 'zh-CN', questions: ['垃圾'] })).data, {
+      items: [{ index: 0, citation: 'lājī', surface: 'lājī', notes: '大陸普通話規範音為 lājī' }],
+    });
+    assert.match((await post(pinyinPath, tc, { ...pinyinReq, questions: ['缺漏測試'] })).data.error, /拼音題數不完整/);
     assert.equal((await call('/api/teacher/gemini', { cookie: other })).data.configured, false);
     const sealed = (await db.prepare('SELECT key_ciphertext FROM teacher_gemini WHERE teacher_id=?').bind('t1').first()).key_ciphertext;
     assert.equal(sealed.includes(geminiKey), false);

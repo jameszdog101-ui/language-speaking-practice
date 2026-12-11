@@ -7,7 +7,7 @@ import { wavDuration, audioResponse } from './audio.mjs';
 import { readLimits, readQuestions, rosterStatements } from './assignment-settings.mjs';
 import { rosterRoutes } from './rosters.mjs';
 import { cardWrites, claimVocabulary, finishVocabulary, learningRoutes, lexiconWrites, loadLexiconCards, vocabularyStatus } from './learning.mjs';
-import { generateVocabulary, parseBatchCount, splitAssignmentText } from './gemini.mjs';
+import { generateQuestionPinyin, generateVocabulary, parseBatchCount, splitAssignmentText } from './gemini.mjs';
 const MAX_AUDIO = 15 * 1024 * 1024;
 const AUDIO_TYPES = new Set([
   "audio/webm",
@@ -303,7 +303,14 @@ async function api(req, env, url, ctx) {
     const t = await teacher(req, env);
     if (!t) return fail('請先登入教師帳號', 401);
     try {
-      return response({ questions: await splitAssignmentText(env, t.id, await bodyJson(req)) });
+      return response({ questions: await splitAssignmentText(env, t.id, await bodyJson(req), { colo: req.cf?.colo }) });
+    } catch (error) { return fail(error.message, 422); }
+  }
+  if (req.method === 'POST' && url.pathname === '/api/teacher/assignments/pinyin') {
+    const t = await teacher(req, env);
+    if (!t) return fail('請先登入教師帳號', 401);
+    try {
+      return response({ items: await generateQuestionPinyin(env, t.id, await bodyJson(req), { colo: req.cf?.colo }) });
     } catch (error) { return fail(error.message, 422); }
   }
   const studentResult = await students.routes(req, env, url); if(studentResult) return studentResult;
@@ -317,6 +324,7 @@ async function api(req, env, url, ctx) {
       environment: env.APP_ENV || "unknown",
       database: "D1",
       audio: "R2",
+      geminiRelay: Boolean(String(env.GEMINI_RELAY_URL ?? "").trim()),
     });
   if (req.method === "POST" && url.pathname === "/api/auth/register") {
     const b = await bodyJson(req),
@@ -880,7 +888,7 @@ async function api(req, env, url, ctx) {
           vocabulary_version: chunkChanged ? vocabularyVersion + 1 : Math.max(2, vocabularyVersion) };
         const targetQuestions = vocabularyVersion === 1 ? nextQuestions : changedQuestions;
         const initialKnownCards = await loadLexiconCards(env, t.id, next, targetQuestions);
-        const output = await generateVocabulary(env, t.id, next, targetQuestions, batchCount, initialKnownCards);
+        const output = await generateVocabulary(env, t.id, next, targetQuestions, batchCount, initialKnownCards, { colo: req.cf?.colo });
         changes.push(...(await cardWrites(env, hash, next, output)).statements);
         changes.push(...(await lexiconWrites(env, hash, t.id, next, output.flatMap(q => q.cards), 'generated')));
         vocabularyVersion = next.vocabulary_version;

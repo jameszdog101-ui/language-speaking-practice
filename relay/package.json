@@ -1,0 +1,13 @@
+{
+  "name": "gemini-region-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Fixed-region authenticated relay for Google Gemini API calls from Cloudflare Workers",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
